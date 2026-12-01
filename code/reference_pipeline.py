@@ -9,185 +9,188 @@ import csv
 import operator
 import os
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import numpy as np
+from typing import Union
 
 from faerun import Faerun
 from rdkit.Chem import (
-    Crippen,
     Descriptors,
     MolFromSmiles,
     rdFingerprintGenerator,
-    rdMolDescriptors,
 )
 from rdkit.Chem.rdchem import Mol
 from rdkit.DataStructs.cDataStructs import BulkTanimotoSimilarity
 from rdkit.ML.Cluster import Butina
 from tmap import TMAP
-from types import SimpleNamespace  # используется вместо словарей,
-                                   # т. к. позволяет использовать точечную
-                                   # нотацию для получения значения
-                                   # (SimpleNamespace.attr вместо dict["key"])
 
-REQUIRED_FIELDS = SimpleNamespace(
-    MOL_ID=SimpleNamespace(
-        name="mol_id"
-    ),
-    SMILES=SimpleNamespace(
-        name="smiles"
-    )
-)
+@dataclass
+class RequiredField:
+    name: str
 
-CALCULATED_FIELDS = SimpleNamespace(
-    FINGERPRINT=SimpleNamespace(
-        name="fingerprint",
-        calculate_value=(rdFingerprintGenerator.GetMorganGenerator(
-            radius=2,
-            fpSize=4096
-        ).GetFingerprint)
-    ),
-    MOL_WEIGHT=SimpleNamespace(
-        name="MW",
-        calculate_value=Descriptors.MolWt
-    ),
-    LOG_P=SimpleNamespace(
-        name="LogP",
-        calculate_value=Descriptors.MolLogP
-    ),
-    TPSA = SimpleNamespace(
-        name="TPSA",
-        calculate_value=Descriptors.TPSA
-    ),
-    HBD = SimpleNamespace(
-        name="HBD",
-        calculate_value=Descriptors.NumHDonors
-    ),
-    HBA = SimpleNamespace(
-        name="HBA",
-        calculate_value=Descriptors.NumHAcceptors
-    ),
-    ROT_BONDS = SimpleNamespace(
-        name="RotBonds",
-        calculate_value=Descriptors.NumRotatableBonds
-    ),
-    RINGS = SimpleNamespace(
-        name="Rings",
-        calculate_value=Descriptors.RingCount
-    ),
-    QED = SimpleNamespace(
-        name="QED",
-        calculate_value=Descriptors.qed
-    ),
-    RO5_PASS = SimpleNamespace(
-        name="Ro5_pass",
-        thresholds=None,
-        calculate_value=None
-    ),
-    CLUSTER = SimpleNamespace(
-        name="cluster",
-        calculate_value=(lambda value: None if isinstance(value, Mol) else value)
-    ),
-    X = SimpleNamespace(
-        name="x",
-        calculate_value=(lambda value: None if isinstance(value, Mol) else value)
-    ),
-    Y = SimpleNamespace(
-        name="y",
-        calculate_value=(lambda value: None if isinstance(value, Mol) else value)
-    )
-)
+class RequiredFields:
+    def __init__(self) -> None:
+        self.mol_id = RequiredField("mol_id")
+        self.smiles = RequiredField("smiles")
 
+@dataclass
+class CalculatedField(RequiredField):
+    descriptor: Callable[[Mol], Union[int, float]]
 
-CALCULATED_FIELDS.RO5_PASS.thresholds = (
-    SimpleNamespace(
-        field=CALCULATED_FIELDS.MOL_WEIGHT,
-        value=500,
-        sign=operator.le
-    ),
-    SimpleNamespace(
-        field=CALCULATED_FIELDS.LOG_P,
-        value=5,
-        sign=operator.le
-    ),
-    SimpleNamespace(
-        field=CALCULATED_FIELDS.HBD,
-        value=5,
-        sign=operator.le
-    ),
-    SimpleNamespace(
-        field=CALCULATED_FIELDS.HBA,
-        value=10,
-        sign=operator.le
-    )
-)
+    def calculate_value(self, molecule: Mol) -> Union[int, float]:
+        return self.descriptor(molecule)
 
-CALCULATED_FIELDS.RO5_PASS.calculate_value = lambda molecule: all(
-    [
-        threshold.sign(
-            threshold.field.calculate_value(molecule), threshold.value
-        ) for threshold in CALCULATED_FIELDS.RO5_PASS.thresholds
-    ]
-)
+@dataclass
+class Threshold:
+    field: CalculatedField
+    value: Union[int, float]
+    sign: Callable[[Union[int, float], Union[int, float]], bool]
 
-INPUT = SimpleNamespace(
-    directory=SimpleNamespace(
-        name=os.path.join("..", "data_folder", "tables")
-    ),
-    file=SimpleNamespace(
-        name="molecules.csv",
-        fields=(
-            REQUIRED_FIELDS.MOL_ID,
-            REQUIRED_FIELDS.SMILES
-        ),
-    )
-)
+    def validate(self, molecule: Mol) -> bool:
+        return self.sign(self.field.calculate_value(molecule), self.value)
 
-OUTPUT = SimpleNamespace(
-    statistics=SimpleNamespace(
-        length=10,
-        fields=(
-            REQUIRED_FIELDS.MOL_ID,
-            CALCULATED_FIELDS.MOL_WEIGHT,
-            CALCULATED_FIELDS.LOG_P,
-            CALCULATED_FIELDS.TPSA,
-            CALCULATED_FIELDS.QED,
-            CALCULATED_FIELDS.RO5_PASS
+class Thresholds:
+    def __init__(self, *thresholds: Threshold) -> None:
+        self.thresholds = thresholds
+
+    def validate(self, molecule: Mol) -> bool:
+        return all(threshold.validate(molecule) for threshold in self.thresholds)
+
+class CalculatedFields:
+
+    GENERATOR = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=4096)
+
+    def __init__(self) -> None:
+        self.fingerprint = CalculatedField(
+            name="fingerprint",
+            descriptor=CalculatedFields.GENERATOR.GetFingerprint,
         )
-    ),
-    plot=SimpleNamespace(
-        name="molecules",
-        fields=(
-            CALCULATED_FIELDS.CLUSTER,
-            CALCULATED_FIELDS.LOG_P,
-            CALCULATED_FIELDS.MOL_WEIGHT
+        self.mol_weight = CalculatedField(
+            name="MW",
+            descriptor=Descriptors.MolWt,
         )
-    ),
-    directory=SimpleNamespace(
-        name=os.path.join("..", "data_folder", "processed_data")
-    ),
-    file=SimpleNamespace(
-        name = SimpleNamespace(
-            valid="molecules_processed_valid.csv",
-            invalid="molecules_processed_invalid.csv"
-        ),
-        fields=(
-            REQUIRED_FIELDS.MOL_ID,
-            REQUIRED_FIELDS.SMILES,
-            CALCULATED_FIELDS.MOL_WEIGHT,
-            CALCULATED_FIELDS.LOG_P,
-            CALCULATED_FIELDS.TPSA,
-            CALCULATED_FIELDS.HBD,
-            CALCULATED_FIELDS.HBA,
-            CALCULATED_FIELDS.ROT_BONDS,
-            CALCULATED_FIELDS.RINGS,
-            CALCULATED_FIELDS.QED,
-            CALCULATED_FIELDS.RO5_PASS
+        self.log_p = CalculatedField(
+            name="CALCULATED_FIELDS.log_p",
+            descriptor=Descriptors.MolLogP,
         )
+        self.tpsa = CalculatedField(
+            name="TPSA",
+            descriptor=Descriptors.TPSA,
+        )
+        self.hbd = CalculatedField(
+            name="HBD",
+            descriptor=Descriptors.NumHDonors,
+        )
+        self.hba = CalculatedField(
+            name="HBA",
+            descriptor=Descriptors.NumHAcceptors,
+        )
+        self.rot_bonds = CalculatedField(
+            name="RotBonds",
+            descriptor=Descriptors.NumRotatableBonds,
+        )
+        self.rings = CalculatedField(
+            name="Rings",
+            descriptor=Descriptors.RingCount,
+        )
+        self.qed = CalculatedField(
+            name="QED",
+            descriptor=Descriptors.qed,
+        )
+        self.ro5_pass = CalculatedField(
+            name="Ro5_pass",
+            descriptor=Thresholds(
+                Threshold(self.mol_weight, 500, operator.le),
+                Threshold(self.log_p, 5, operator.le),
+                Threshold(self.hba, 5, operator.le),
+                Threshold(self.hbd, 10, operator.le),
+            ).validate,
+        )
+        self.cluster = CalculatedField(
+            name="cluster",
+            descriptor=self.initialize_attribute,
+        )
+        self.x = CalculatedField(
+            name="cluster",
+            descriptor=self.initialize_attribute,
+        )
+        self.y = CalculatedField(
+            name="cluster",
+            descriptor=self.initialize_attribute,
+        )
+
+    def initialize_attribute(self, value):
+        return -1 if isinstance(value, Mol) else value
+
+REQUIRED_FIELDS = RequiredFields()
+CALCULATED_FIELDS = CalculatedFields()
+
+@dataclass
+class DataStream:
+    filename: str
+    directory: str = "."
+    path: str = ""
+    fields: tuple[RequiredField | CalculatedField, ...] = (
+        REQUIRED_FIELDS.mol_id,
+        REQUIRED_FIELDS.smiles
+    )
+
+    def __post_init__(self):
+        if self.filename:
+            if self.path:
+                raise ValueError
+            self.path = os.path.join(self.directory, self.filename)
+        elif self.path:
+            self.directory, self.file = os.path.split(self.path)   
+    
+
+INPUT = DataStream(
+    directory=os.path.join("..", "data_folder", "tables"),
+    filename="molecules.csv",
+)
+
+OUTPUT_DIR = os.path.join("..", "data_folder", "processed_data")
+
+OUTPUT_INVALID = DataStream(
+    directory=OUTPUT_DIR,
+    filename="molecules_processed_invalid.csv",
+)
+
+OUTPUT_VALID = DataStream(
+    directory=OUTPUT_DIR,
+    filename="molecules_processed_valid.csv",
+    fields=(
+        REQUIRED_FIELDS.mol_id,
+        REQUIRED_FIELDS.smiles,
+        CALCULATED_FIELDS.mol_weight,
+        CALCULATED_FIELDS.log_p,
+        CALCULATED_FIELDS.tpsa,
+        CALCULATED_FIELDS.hbd,
+        CALCULATED_FIELDS.hba,
+        CALCULATED_FIELDS.rot_bonds,
+        CALCULATED_FIELDS.rings,
+        CALCULATED_FIELDS.qed,
+        CALCULATED_FIELDS.ro5_pass,
     ),
 )
 
-def check_header(header: list[str]) -> bool:
-    required_fields = [field.name for field in vars(REQUIRED_FIELDS).values()]
-    return set(required_fields).issubset(set(header))
+OUTPUT_STATS_LEN = 10
+OUTPUT_STATS_FIELDS = (
+    REQUIRED_FIELDS.mol_id,
+    CALCULATED_FIELDS.mol_weight,
+    CALCULATED_FIELDS.log_p,
+    CALCULATED_FIELDS.tpsa,
+    CALCULATED_FIELDS.qed,
+    CALCULATED_FIELDS.ro5_pass,
+)
+
+OUTPUT_PLOT_NAME = "molecules"
+OUTPUT_PLOT_FIELDS = (
+    CALCULATED_FIELDS.cluster,
+    CALCULATED_FIELDS.log_p,
+    CALCULATED_FIELDS.mol_weight,
+)
 
 def update_table(input_file_path: str) -> tuple[list[dict], list[dict]]:
     """
@@ -195,23 +198,18 @@ def update_table(input_file_path: str) -> tuple[list[dict], list[dict]]:
     and stores results into dictionary.
     """
     with open(input_file_path, newline="", encoding="utf-8") as input_file:
-        header = input_file.readline().rstrip().split(",")
-        if check_header(header):
-            molecules_valid, molecules_invalid = [], []
-            for line in input_file:
-                row_values = dict(zip(header, line.rstrip().split(",")))
-                molecule = MolFromSmiles(row_values[REQUIRED_FIELDS.SMILES.name])
-                calculated_fields = vars(CALCULATED_FIELDS).values()
-                if molecule:
-                    for field in calculated_fields:
-                        row_values.update(
-                            {field.name: field.calculate_value(molecule)}
-                        )
-                    molecules_valid.append(row_values)
-                else:
-                    molecules_invalid.append(row_values)
-        else:
-            raise KeyError("Error reading source table: invalid header.")
+        molecules_valid = []
+        molecules_invalid = []
+        for line in csv.DictReader(input_file):
+            molecule = MolFromSmiles(line[REQUIRED_FIELDS.smiles.name])
+            if molecule:
+                for field in vars(CALCULATED_FIELDS).values():
+                    line.update(
+                        {field.name: field.calculate_value(molecule)}
+                    )
+                molecules_valid.append(line)
+            else:
+                molecules_invalid.append(line)
     return molecules_valid, molecules_invalid
 
 def print_statistics(molecules_valid: list, molecules_invalid: list) -> None:
@@ -220,13 +218,13 @@ def print_statistics(molecules_valid: list, molecules_invalid: list) -> None:
     """
     total_count = len(molecules_valid) + len(molecules_invalid)
     print(f"Valid molecules: {len(molecules_valid)} / {total_count}")
-    print(f"Ro5 passed: {sum(molecule[CALCULATED_FIELDS.RO5_PASS.name] for molecule in molecules_valid)} / {total_count}")
-    molecular_weights = [molecule[CALCULATED_FIELDS.MOL_WEIGHT.name] for molecule in molecules_valid]
+    print(f"Ro5 passed: {sum(molecule[CalculatedFields().ro5_pass.name] for molecule in molecules_valid)} / {total_count}")
+    molecular_weights = [molecule[CalculatedFields().mol_weight.name] for molecule in molecules_valid]
     print(f"Molecular weights range: {min(molecular_weights):.1f} — {max(molecular_weights):.1f}")
     print()
-    print(*[field.name for field in OUTPUT.statistics.fields], sep="\t")
-    for molecule in molecules_valid[:OUTPUT.statistics.length]:
-        print(*[molecule[field.name] for field in OUTPUT.statistics.fields], sep="\t")
+    print(*[field.name for field in OUTPUT_STATS_FIELDS], sep="\t")
+    for molecule in molecules_valid[:OUTPUT_STATS_LEN]:
+        print(*[molecule[field.name] for field in OUTPUT_STATS_FIELDS], sep="\t")
     print()
 
 def clusterize(molecules_valid: list[dict]) -> None:
@@ -234,7 +232,7 @@ def clusterize(molecules_valid: list[dict]) -> None:
     Performs clasterization.
     """
     fingerprints = [
-        molecule[CALCULATED_FIELDS.FINGERPRINT.name] for molecule in molecules_valid
+        molecule[CALCULATED_FIELDS.fingerprint.name] for molecule in molecules_valid
     ]
     distances = []
     for index in range(1, len(fingerprints)):
@@ -253,29 +251,27 @@ def clusterize(molecules_valid: list[dict]) -> None:
     )
     for cluster_id, members in enumerate(clusters):
         for index in members:
-            molecules_valid[index][CALCULATED_FIELDS.CLUSTER.name] = cluster_id
+            molecules_valid[index][CALCULATED_FIELDS.cluster.name] = cluster_id
 
 def plot_graph(
         molecules_valid: list[dict],
-        output_dir: str = OUTPUT.directory.name,
-        plot_name: str = OUTPUT.plot.name
+        output_dir: str = OUTPUT_DIR,
+        plot_name: str = OUTPUT_PLOT_NAME
 ) -> None:
-    """
-    Creates layout and draws a graph using Faerun library.
-    """
+    """Creates layout and draws a graph using Faerun library."""
     fingerprints = np.array(
         [
-            list(molecule[CALCULATED_FIELDS.FINGERPRINT.name]) for molecule in molecules_valid
+            list(molecule[CALCULATED_FIELDS.fingerprint.name]) for molecule in molecules_valid
         ], dtype=np.uint8
     )
     x, y, s, t = TMAP(metric="jaccard", n_neighbors=10).fit_transform(fingerprints)
     for molecule, xi, yi in zip(molecules_valid, x, y):
-        molecule[CALCULATED_FIELDS.X.name] = xi
-        molecule[CALCULATED_FIELDS.Y.name] = yi
+        molecule[CALCULATED_FIELDS.x.name] = xi
+        molecule[CALCULATED_FIELDS.y.name] = yi
 
     f = Faerun(view="front", coords=False, clear_color="#FFFFFF")
     
-    plot_fields_names = [field.name for field in OUTPUT.plot.fields]
+    plot_fields_names = [field.name for field in OUTPUT_PLOT_FIELDS]
     required_fields_names = [
         field.name for field in vars(REQUIRED_FIELDS).values()
     ]
@@ -304,14 +300,12 @@ def plot_graph(
         point_helper=plot_name,
         color="#222222",
     )
-    f.plot(plot_name, path=output_dir, template=REQUIRED_FIELDS.SMILES.name)
+    f.plot(plot_name, path=output_dir, template=REQUIRED_FIELDS.smiles.name)
 
 def filter_output_fields(molecules: list[dict]) -> list[dict]:
-    """
-    Filters record info only to required fields.
-    """
+    """Filters record info only to required fields."""
     return [
-        {field.name: molecule[field.name] for field in OUTPUT.file.fields}
+        {field.name: molecule[field.name] for field in OUTPUT_VALID.fields}
         for molecule in molecules
     ]
 
@@ -319,38 +313,33 @@ def save(
         values: list[dict],
         file_path: str
 ) -> None:
-    """
-    Saves data to a specified file.
-    """
-    with open(file_path, "w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(
-            fh,
-            fieldnames=[field.name for field in OUTPUT.file.fields]
-        )
-        writer.writeheader()
-        writer.writerows(values)
-        print(f"{file_path}\tsaved")
+    """Saves data to a specified file."""
+    with open(file_path, "w", newline="", encoding="utf-8") as output_file:
+        if values:
+            writer = csv.DictWriter(
+                output_file,
+                fieldnames=values[0].keys()
+            )
+            writer.writeheader()
+            writer.writerows(values)
+            print(f"{file_path}\tsaved")
 
 def run() -> None:
     """
     Orchestrates the pipeline.
     """
-    input_path = os.path.join(INPUT.directory.name, INPUT.file.name)
-    output_path_valid = os.path.join(OUTPUT.directory.name, OUTPUT.file.name.valid)
-    output_path_invalid = os.path.join(OUTPUT.directory.name, OUTPUT.file.name.invalid)
-
-    molecules_valid, molecules_invalid = update_table(input_path)
+    molecules_valid, molecules_invalid = update_table(INPUT.path)
     if any([molecules_valid, molecules_invalid]):
-        os.makedirs(OUTPUT.directory.name, exist_ok=True)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
         if molecules_valid:
             print_statistics(molecules_valid, molecules_invalid)
             clusterize(molecules_valid)
             plot_graph(molecules_valid)
             molecules_valid_filtered = filter_output_fields(molecules_valid)
             molecules_invalid_filtered = filter_output_fields(molecules_invalid)
-            save(molecules_valid_filtered, output_path_valid)
+            save(molecules_valid_filtered, OUTPUT_VALID.path)
         if molecules_invalid:
-            save(molecules_invalid_filtered, output_path_invalid)
+            save(molecules_invalid_filtered, OUTPUT_INVALID.path)
 
 
 if __name__ == "__main__":
